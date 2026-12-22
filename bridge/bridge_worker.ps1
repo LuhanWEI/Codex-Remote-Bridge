@@ -17,9 +17,19 @@ function Read-BridgeConfig {
 }
 
 function Test-ProcessAlive {
-    param([string]$PidPath)
+    param(
+        [string]$PidPath,
+        [string]$HeartbeatPath
+    )
 
-    if (-not (Test-Path -LiteralPath $PidPath)) {
+    if (-not (Test-Path -LiteralPath $PidPath) -or -not (Test-Path -LiteralPath $HeartbeatPath)) {
+        return $false
+    }
+
+    # Windows reuses PIDs, so a leftover pid.txt can name an unrelated process.
+    # A live worker also refreshes its heartbeat file.
+    $heartbeatAge = [datetime]::UtcNow - (Get-Item -LiteralPath $HeartbeatPath).LastWriteTimeUtc
+    if ($heartbeatAge.TotalSeconds -ge 30) {
         return $false
     }
 
@@ -40,10 +50,22 @@ function Write-TextFile {
     Set-Content -LiteralPath $Path -Value $Value -Encoding UTF8
 }
 
+function Update-Heartbeat {
+    param([string]$Path)
+
+    # A reader may briefly lock the file; skipping one beat is harmless.
+    try {
+        Write-TextFile -Path $Path -Value (Get-Date -Format "o")
+    } catch {
+        Write-Host "Heartbeat skipped: $($_.Exception.Message)"
+    }
+}
+
 function Invoke-BridgeRequest {
     param(
         [string]$Request,
-        [string]$ProjectRoot
+        [string]$ProjectRoot,
+        [string]$HeartbeatPath
     )
 
     $outputBuilder = [System.Text.StringBuilder]::new()
@@ -59,9 +81,19 @@ function Invoke-BridgeRequest {
     $process.StartInfo.RedirectStandardError = $true
 
     [void]$process.Start()
-    $stdout = $process.StandardOutput.ReadToEnd()
-    $stderr = $process.StandardError.ReadToEnd()
-    $process.WaitForExit()
+    # Drain both streams at once: reading them one after the other deadlocks
+    # when the child fills the pipe that is not being read.
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    $streamTasks = [System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask)
+    while (-not [System.Threading.Tasks.Task]::WaitAll($streamTasks, 1000)) {
+        Update-Heartbeat -Path $HeartbeatPath
+    }
+    while (-not $process.WaitForExit(1000)) {
+        Update-Heartbeat -Path $HeartbeatPath
+    }
+    $stdout = $stdoutTask.Result
+    $stderr = $stderrTask.Result
 
     [void]$outputBuilder.AppendLine("COMMAND:")
     [void]$outputBuilder.AppendLine($Request)
@@ -93,7 +125,7 @@ $heartbeatPath = Join-Path $bridgeDir "heartbeat.txt"
 
 New-Item -ItemType Directory -Force -Path $bridgeDir | Out-Null
 
-if (Test-ProcessAlive -PidPath $pidPath) {
+if (Test-ProcessAlive -PidPath $pidPath -HeartbeatPath $heartbeatPath) {
     Write-Host "A bridge worker is already running."
     exit 0
 }
@@ -114,7 +146,7 @@ Write-Host "Close this window to stop the bridge worker."
 
 while ($true) {
     try {
-        Write-TextFile -Path $heartbeatPath -Value (Get-Date -Format "o")
+        Update-Heartbeat -Path $heartbeatPath
 
         if (-not (Test-Path -LiteralPath $requestPath)) {
             Start-Sleep -Seconds 1
@@ -127,7 +159,8 @@ while ($true) {
             continue
         }
 
-        $request = (Get-Content -LiteralPath $requestPath -Raw).Trim()
+        # The cast turns the $null returned for an empty file into "".
+        $request = ([string](Get-Content -LiteralPath $requestPath -Raw -Encoding UTF8)).Trim()
         if ([string]::IsNullOrWhiteSpace($request)) {
             $lastRequestWriteTimeUtc = $requestItem.LastWriteTimeUtc
             Start-Sleep -Seconds 1
@@ -138,7 +171,7 @@ while ($true) {
         Write-TextFile -Path $statusPath -Value "RUNNING"
         Write-TextFile -Path $outputPath -Value "Running request."
 
-        $result = Invoke-BridgeRequest -Request $request -ProjectRoot $projectRoot
+        $result = Invoke-BridgeRequest -Request $request -ProjectRoot $projectRoot -HeartbeatPath $heartbeatPath
         Write-TextFile -Path $outputPath -Value $result.Output
 
         if ($result.ExitCode -eq 0) {
