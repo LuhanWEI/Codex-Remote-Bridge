@@ -39,9 +39,13 @@ New-Item -ItemType Directory -Force -Path $localArchiveDir | Out-Null
 New-Item -ItemType Directory -Force -Path $localCodeArchiveDir | Out-Null
 
 scp -i $sshKeyPath $remoteSpec $downloadPath
+if ($LASTEXITCODE -ne 0) {
+    throw "scp failed with exit code $LASTEXITCODE. See docs/troubleshooting.md."
+}
 Expand-Archive -LiteralPath $downloadPath -DestinationPath $localArchiveDir -Force
 
-Get-ChildItem -LiteralPath $localArchiveDir -Recurse -File -Include "*.py","*.bak" |
+Get-ChildItem -LiteralPath $localArchiveDir -Recurse -File |
+    Where-Object { $_.Extension -in ".py", ".bak" } |
     ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $localCodeArchiveDir -Force
     }
