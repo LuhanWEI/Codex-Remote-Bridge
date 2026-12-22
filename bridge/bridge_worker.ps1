@@ -159,8 +159,8 @@ while ($true) {
             continue
         }
 
-        # The cast turns the $null returned for an empty file into "".
-        $request = ([string](Get-Content -LiteralPath $requestPath -Raw -Encoding UTF8)).Trim()
+        # Get-Content returns nothing for an empty file; the string expansion makes that "".
+        $request = "$(Get-Content -LiteralPath $requestPath -Raw -Encoding UTF8)".Trim()
         if ([string]::IsNullOrWhiteSpace($request)) {
             $lastRequestWriteTimeUtc = $requestItem.LastWriteTimeUtc
             Start-Sleep -Seconds 1
